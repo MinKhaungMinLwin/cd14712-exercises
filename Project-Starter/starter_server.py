@@ -26,7 +26,7 @@ mcp = FastMCP("llm_inference")
 @mcp.tool()
 def scrape_websites(
     websites: Dict[str, str],
-    formats: List[str] = ['markdown', 'html'],
+    formats: List[str] = ['markdown'],
     api_key: Optional[str] = None
 ) -> List[str]:
     """
@@ -34,7 +34,8 @@ def scrape_websites(
     
     Args:
         websites: Dictionary of provider_name -> URL mappings
-        formats: List of formats to scrape ['markdown', 'html'] (default: both)
+        formats: List of formats to scrape, e.g. ['markdown', 'html'] (default: ['markdown'],
+                 which holds the pricing text at a fraction of the size of the HTML)
         api_key: Firecrawl API key (if None, expects environment variable)
         
     Returns:
@@ -166,11 +167,32 @@ def extract_scraped_info(identifier: str) -> str:
     def normalize(value: str) -> str:
         return value.strip().lower().rstrip("/")
 
-    wanted = normalize(identifier)
+    # Letters and digits only, without "www.", so "CloudRift AI", "cloudrift.ai"
+    # and "www.cloudrift.ai" can be matched to the saved "cloudrift" entry
+    def compact(value: str) -> str:
+        value = normalize(value).removeprefix("https://").removeprefix("http://").removeprefix("www.")
+        return "".join(ch for ch in value if ch.isalnum())
 
-    for provider_name, metadata in scraped_metadata.items():
-        candidates = [provider_name, metadata.get("url", ""), metadata.get("domain", "")]
-        if wanted not in (normalize(c) for c in candidates if c):
+    wanted = normalize(identifier)
+    wanted_compact = compact(identifier)
+
+    def matches(provider_name: str, metadata: dict) -> bool:
+        candidates = [c for c in (provider_name, metadata.get("url", ""), metadata.get("domain", "")) if c]
+        if wanted in (normalize(c) for c in candidates):
+            return True
+        # Looser match: the identifier is the provider's name or domain with extra words,
+        # e.g. "cloudrift ai" -> "cloudrift"
+        loose = [compact(provider_name), compact(metadata.get("domain", ""))]
+        return any(c and (wanted_compact == c or wanted_compact.startswith(c)) for c in loose)
+
+    # Prefer an exact match; fall back to the looser one
+    ordered = sorted(
+        scraped_metadata.items(),
+        key=lambda item: wanted not in (normalize(c) for c in (item[0], item[1].get("url", ""), item[1].get("domain", "")) if c),
+    )
+
+    for provider_name, metadata in ordered:
+        if not matches(provider_name, metadata):
             continue
 
         result = metadata.copy()
