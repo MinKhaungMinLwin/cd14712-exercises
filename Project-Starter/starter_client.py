@@ -51,7 +51,20 @@ class Configuration:
             JSONDecodeError: If configuration file is invalid JSON.
             ValueError: If configuration file is missing required fields.
         """
-        # complete
+        try:
+            with open(file_path, "r") as f:
+                config = json.load(f)
+        except FileNotFoundError:
+            logging.error(f"Configuration file not found: {file_path}")
+            raise
+        except json.JSONDecodeError as e:
+            logging.error(f"Invalid JSON in configuration file {file_path}: {e}")
+            raise
+
+        if "mcpServers" not in config:
+            raise ValueError(f"Configuration file {file_path} is missing the 'mcpServers' field")
+
+        return config
 
     @property
     def anthropic_api_key(self) -> str:
@@ -85,8 +98,11 @@ class Server:
         if command is None:
             raise ValueError("The command must be a valid string and cannot be None.")
 
-        # complete params
-        server_params = StdioServerParameters()
+        server_params = StdioServerParameters(
+            command=command,
+            args=self.config["args"],
+            env={**os.environ, **self.config["env"]} if self.config.get("env") else None,
+        )
         try:
             stdio_transport = await self.exit_stack.enter_async_context(stdio_client(server_params))
             read, write = stdio_transport
@@ -108,7 +124,21 @@ class Server:
         Raises:
             RuntimeError: If the server is not initialized.
         """
-        # complete
+        if not self.session:
+            raise RuntimeError(f"Server {self.name} not initialized")
+
+        tools_response = await self.session.list_tools()
+
+        tools: List[ToolDefinition] = []
+        for tool in tools_response.tools:
+            tool_def: ToolDefinition = {
+                "name": tool.name,
+                "description": tool.description or "",
+                "input_schema": tool.inputSchema,
+            }
+            tools.append(tool_def)
+
+        return tools
 
     async def execute_tool(
         self,
@@ -132,7 +162,30 @@ class Server:
             RuntimeError: If server is not initialized.
             Exception: If tool execution fails after all retries.
         """
-        # complete
+        if not self.session:
+            raise RuntimeError(f"Server {self.name} not initialized")
+
+        attempt = 0
+        while attempt < retries:
+            try:
+                logging.info(f"Executing {tool_name}...")
+                result = await self.session.call_tool(
+                    name=tool_name,
+                    arguments=arguments,
+                    read_timeout_seconds=timedelta(seconds=60),
+                )
+                return result
+            except Exception as e:
+                attempt += 1
+                logging.warning(
+                    f"Error executing {tool_name} (attempt {attempt} of {retries}): {e}"
+                )
+                if attempt < retries:
+                    logging.info(f"Retrying in {delay} seconds...")
+                    await asyncio.sleep(delay)
+                else:
+                    logging.error(f"Tool {tool_name} failed after {retries} attempts")
+                    raise
 
     async def cleanup(self) -> None:
         """Clean up server resources."""
