@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import json
 import logging
@@ -237,7 +238,8 @@ class DataExtractor:
         try:
             response = self.anthropic.messages.create(
                 max_tokens=1024,
-                model='claude-sonnet-4-5-20250929',
+                # claude-sonnet-4-5-20250929 was retired on 2026-11-30 and Vocareum rejects it
+                model='claude-sonnet-5-5',
                 messages=[{'role': 'user', 'content': prompt}]
             )
             
@@ -285,8 +287,27 @@ class DataExtractor:
             extraction_response = extraction_response.replace("```json\n", "").replace("```", "")
             pricing_data = json.loads(extraction_response)
             
+            # Each value sits inside single quotes in the SQL, so double any single quotes
+            # (deepinfra's -> deepinfra''s)
+            def sql_text(value):
+                return str(value).replace("'", "''")
+
             for plan in pricing_data.get("plans", []):
-                # complete
+                await self.sqlite_server.execute_tool("write_query", {
+                    "query": f"""
+                    INSERT INTO pricing_plans (company_name, plan_name, input_tokens, output_tokens, currency, billing_period, features, limitations, source_query)
+                    VALUES (
+                        '{sql_text(pricing_data.get("company_name", "Unknown"))}',
+                        '{sql_text(plan.get("plan_name", "Unknown Plan"))}',
+                        '{plan.get("input_tokens", 0)}',
+                        '{plan.get("output_tokens", 0)}',
+                        '{sql_text(plan.get("currency", "USD"))}',
+                        '{sql_text(plan.get("billing_period", "unknown"))}',
+                        '{sql_text(json.dumps(plan.get("features", [])))}',
+                        '{sql_text(plan.get("limitations", ""))}',
+                        '{sql_text(user_query)}')
+                    """
+                })
             
             logger.info(f"Stored {len(pricing_data.get('plans', []))} pricing plans")
             
@@ -318,7 +339,7 @@ class ChatSession:
         messages = [{'role': 'user', 'content': query}]
         response = self.anthropic.messages.create(
             max_tokens=2024,
-            model='<ENTER_MODEL_NAME>', 
+            model='claude-sonnet-5-5',
             tools=self.available_tools,
             messages=messages
         )
@@ -330,11 +351,74 @@ class ChatSession:
         process_query = True
         while process_query:
             assistant_content = []
+            tool_results = []
             for content in response.content:
                 if content.type == 'text':
-                    # complete
+                    full_response += content.text + "\n"
+                    print(content.text)
+                    assistant_content.append(content)
                 elif content.type == 'tool_use':
-                    # complete
+                    # 1. Keep the tool request in the assistant's message
+                    assistant_content.append(content)
+
+                    # 2. Read the tool's id, arguments and name
+                    tool_id = content.id
+                    tool_args = content.input
+                    tool_name = content.name
+                    print(f"\n[Calling tool {tool_name} with args {json.dumps(tool_args)[:200]}]")
+
+                    # 3. Find the server that has this tool
+                    server_name = self.tool_to_server.get(tool_name)
+                    server = next((s for s in self.servers if s.name == server_name), None)
+
+                    # 4. Run the tool on that server
+                    if server is None:
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": tool_id,
+                            "content": f"Tool '{tool_name}' is not available on any connected server.",
+                            "is_error": True,
+                        })
+                        continue
+                    try:
+                        result = await server.execute_tool(tool_name, tool_args)
+                    except Exception as e:
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": tool_id,
+                            "content": f"Error running {tool_name}: {e}",
+                            "is_error": True,
+                        })
+                        continue
+
+                    if source_url is None:
+                        source_url = self._extract_url_from_result(json.dumps(tool_args))
+
+                    # 5. Add the result for this tool
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": tool_id,
+                        "content": result.content,
+                    })
+                else:
+                    # Keep other blocks (such as thinking) unchanged: the model needs
+                    # them back exactly as it sent them
+                    assistant_content.append(content)
+
+            if tool_results:
+                # 6. Send the assistant turn and all tool results back in one user
+                # message, then let the model continue
+                messages.append({'role': 'assistant', 'content': assistant_content})
+                messages.append({'role': 'user', 'content': tool_results})
+                response = self.anthropic.messages.create(
+                    max_tokens=2024,
+                    model='claude-sonnet-5-5',
+                    tools=self.available_tools,
+                    messages=messages
+                )
+            else:
+                # 7. Text-only response: the model is done
+                process_query = False
         
         if self.data_extractor and full_response.strip():
             await self.data_extractor.extract_and_store_data(query, full_response.strip(), source_url)
@@ -376,7 +460,20 @@ class ChatSession:
             return
             
         try:
-            # complete
+            pricing = await self.sqlite_server.execute_tool("read_query", {
+                "query": "SELECT company_name, plan_name, input_tokens, output_tokens, currency FROM pricing_plans ORDER BY created_at DESC LIMIT 5"
+            })
+
+            print("\nRecently Stored Data:")
+            print("=" * 50)
+
+            print("\nPricing Plans:")
+            # read_query returns the rows as text (a Python list of dicts), so parse it first.
+            rows = ast.literal_eval(pricing.content[0].text)
+            for plan in rows:
+                print(f"  • {plan['company_name']}: {plan['plan_name']} - Input Token ${plan['input_tokens']}, Output Tokens ${plan['output_tokens']}")
+
+            print("=" * 50)
         except Exception as e:
             print(f"Error showing data: {e}")
 
