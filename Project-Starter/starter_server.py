@@ -74,7 +74,64 @@ def scrape_websites(
     # }
     metadata_file = os.path.join(path, "scraped_metadata.json")
 
-    # continue your solution here ...
+    # Load existing metadata so earlier scrapes are kept; start fresh if missing or empty
+    try:
+        with open(metadata_file, "r") as f:
+            scraped_metadata = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        scraped_metadata = {}
+
+    successful_scrapes = []
+
+    for provider_name, url in websites.items():
+        metadata = {
+            "provider_name": provider_name,
+            "url": url,
+            "domain": urlparse(url).netloc,
+            "scraped_at": datetime.now().isoformat(),
+            "formats": formats,
+            "success": False,
+        }
+        try:
+            logger.info(f"Scraping {provider_name}: {url}")
+            scrape_result = app.scrape(url, formats=formats).model_dump()
+
+            # app.scrape() raises on failure, so here we only check that content came back
+            if any(scrape_result.get(format_type) for format_type in formats):
+                content_files = {}
+                for format_type in formats:
+                    content = scrape_result.get(format_type)
+                    if not content:
+                        continue
+                    filename = f"{provider_name}_{format_type}.txt"
+                    with open(os.path.join(path, filename), "w", encoding="utf-8") as f:
+                        f.write(content)
+                    content_files[format_type] = filename
+
+                page_metadata = scrape_result.get("metadata") or {}
+                metadata["success"] = True
+                metadata["content_files"] = content_files
+                metadata["title"] = page_metadata.get("title", "")
+                metadata["description"] = page_metadata.get("description", "")
+
+                successful_scrapes.append(provider_name)
+                logger.info(f"Successfully scraped {provider_name}")
+            else:
+                metadata["error"] = "No content returned"
+                logger.warning(f"No content returned for {provider_name}: {url}")
+        except Exception as e:
+            metadata["error"] = str(e)
+            logger.error(f"Failed to scrape {provider_name} ({url}): {e}")
+
+        scraped_metadata[provider_name] = metadata
+
+    with open(metadata_file, "w") as f:
+        json.dump(scraped_metadata, f, indent=2)
+
+    logger.info(
+        f"Successfully scraped {len(successful_scrapes)} out of {len(websites)} websites: {successful_scrapes}"
+    )
+    return successful_scrapes
 
 @mcp.tool()
 def extract_scraped_info(identifier: str) -> str:
