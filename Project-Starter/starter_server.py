@@ -146,12 +146,48 @@ def extract_scraped_info(identifier: str) -> str:
     """
     
     logger.info(f"Extracting information for identifier: {identifier}")
-    logger.info(f"Files in {SCRAPE_DIR}: {os.listdir(SCRAPE_DIR)}")
+    if os.path.isdir(SCRAPE_DIR):
+        logger.info(f"Files in {SCRAPE_DIR}: {os.listdir(SCRAPE_DIR)}")
 
     metadata_file = os.path.join(SCRAPE_DIR, "scraped_metadata.json")
     logger.info(f"Checking metadata file: {metadata_file}")
 
-    # contine your response here ...
+    not_found = f"There's no saved information related to identifier '{identifier}'."
+
+    try:
+        with open(metadata_file, "r") as f:
+            scraped_metadata = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError) as e:
+        logger.warning(f"Could not load {metadata_file}: {e}")
+        return not_found
+
+    # Compare case-insensitively and ignore a trailing slash, so "Groq" or
+    # "https://groq.com/pricing/" still match the saved entry
+    def normalize(value: str) -> str:
+        return value.strip().lower().rstrip("/")
+
+    wanted = normalize(identifier)
+
+    for provider_name, metadata in scraped_metadata.items():
+        candidates = [provider_name, metadata.get("url", ""), metadata.get("domain", "")]
+        if wanted not in (normalize(c) for c in candidates if c):
+            continue
+
+        result = metadata.copy()
+        if "content_files" in metadata:
+            result["content"] = {}
+            for format_type, filename in metadata["content_files"].items():
+                file_path = os.path.join(SCRAPE_DIR, filename)
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        result["content"][format_type] = f.read()
+                except FileNotFoundError:
+                    logger.warning(f"Content file missing for {provider_name}: {file_path}")
+
+        logger.info(f"Found saved information for {provider_name}")
+        return json.dumps(result, indent=2)
+
+    return not_found
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")
