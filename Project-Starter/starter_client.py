@@ -18,6 +18,16 @@ from mcp.client.stdio import stdio_client
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
+SYSTEM_PROMPT = """You are PriceScout, a competitor pricing analyst for LLM inference providers.
+Use saved data before scraping: call extract_scraped_info with the provider name, URL or domain,
+or read the pricing_plans table with read_query. Only call scrape_websites when nothing useful is
+saved for that provider, or when the user explicitly asks you to scrape. After a scrape request,
+reply briefly with how many sites were scraped and which ones; do not summarize their prices unless asked.
+The pricing_plans table has the columns company_name, plan_name, input_tokens, output_tokens
+(USD per 1M tokens), currency, billing_period, features, limitations, source_query, created_at.
+Answer from the saved content, give prices per 1M tokens, and say clearly when a price is not listed."""
+
+
 class ToolDefinition(TypedDict):
     name: str
     description: str
@@ -237,7 +247,8 @@ class DataExtractor:
         """Use Claude to extract structured data."""
         try:
             response = self.anthropic.messages.create(
-                max_tokens=1024,
+                # 1024 cut long comparisons off mid-JSON, so leave room for many plans
+                max_tokens=4096,
                 # claude-sonnet-4-5-20250929 was retired on 2026-11-30 and Vocareum rejects it
                 model='claude-sonnet-5-5',
                 messages=[{'role': 'user', 'content': prompt}]
@@ -279,37 +290,46 @@ class DataExtractor:
                     }}
                 ]
             }}
-            
+
+            If the text covers more than one company, return a JSON array with one such object per company.
+
             Return only valid JSON, no other text. Do not return your response enclosed in ```json```
             """
             
             extraction_response = await self._get_structured_extraction(extraction_prompt)
             extraction_response = extraction_response.replace("```json\n", "").replace("```", "")
-            pricing_data = json.loads(extraction_response)
-            
+            extracted = json.loads(extraction_response)
+            # One object for a single company, or a list of them for a comparison
+            companies = extracted if isinstance(extracted, list) else [extracted]
+
             # Each value sits inside single quotes in the SQL, so double any single quotes
             # (deepinfra's -> deepinfra''s)
             def sql_text(value):
                 return str(value).replace("'", "''")
 
-            for plan in pricing_data.get("plans", []):
-                await self.sqlite_server.execute_tool("write_query", {
-                    "query": f"""
-                    INSERT INTO pricing_plans (company_name, plan_name, input_tokens, output_tokens, currency, billing_period, features, limitations, source_query)
-                    VALUES (
-                        '{sql_text(pricing_data.get("company_name", "Unknown"))}',
-                        '{sql_text(plan.get("plan_name", "Unknown Plan"))}',
-                        '{plan.get("input_tokens", 0)}',
-                        '{plan.get("output_tokens", 0)}',
-                        '{sql_text(plan.get("currency", "USD"))}',
-                        '{sql_text(plan.get("billing_period", "unknown"))}',
-                        '{sql_text(json.dumps(plan.get("features", [])))}',
-                        '{sql_text(plan.get("limitations", ""))}',
-                        '{sql_text(user_query)}')
-                    """
-                })
+            stored = 0
+            for pricing_data in companies:
+                if not isinstance(pricing_data, dict):
+                    continue
+                for plan in pricing_data.get("plans", []):
+                    await self.sqlite_server.execute_tool("write_query", {
+                        "query": f"""
+                        INSERT INTO pricing_plans (company_name, plan_name, input_tokens, output_tokens, currency, billing_period, features, limitations, source_query)
+                        VALUES (
+                            '{sql_text(pricing_data.get("company_name", "Unknown"))}',
+                            '{sql_text(plan.get("plan_name", "Unknown Plan"))}',
+                            '{plan.get("input_tokens", 0)}',
+                            '{plan.get("output_tokens", 0)}',
+                            '{sql_text(plan.get("currency", "USD"))}',
+                            '{sql_text(plan.get("billing_period", "unknown"))}',
+                            '{sql_text(json.dumps(plan.get("features", [])))}',
+                            '{sql_text(plan.get("limitations", ""))}',
+                            '{sql_text(user_query)}')
+                        """
+                    })
+                    stored += 1
             
-            logger.info(f"Stored {len(pricing_data.get('plans', []))} pricing plans")
+            logger.info(f"Stored {stored} pricing plans")
             
         except Exception as e:
             logging.error(f"Error extracting pricing data: {e}")
@@ -340,6 +360,7 @@ class ChatSession:
         response = self.anthropic.messages.create(
             max_tokens=2024,
             model='claude-sonnet-5-5',
+            system=SYSTEM_PROMPT,
             tools=self.available_tools,
             messages=messages
         )
@@ -413,6 +434,7 @@ class ChatSession:
                 response = self.anthropic.messages.create(
                     max_tokens=2024,
                     model='claude-sonnet-5-5',
+                    system=SYSTEM_PROMPT,
                     tools=self.available_tools,
                     messages=messages
                 )
